@@ -1,11 +1,26 @@
+from collections import Counter
+from pathlib import Path
 import os
 import tempfile
 
+import joblib
 import librosa
 import numpy as np
+from audio_features import SAMPLE_RATE, extract_features
 from fastapi import FastAPI, File, HTTPException, UploadFile
 
 app = FastAPI(title="MoodWave Music Analysis API")
+
+MODEL_PATH = Path(__file__).parent / "data" / "mood_model.joblib"
+
+if not MODEL_PATH.exists():
+    raise RuntimeError(
+        "mood_model.joblib mouch mawjoud. "
+        "Ranni train_model.py 9bal ma tchaggel el API."
+    )
+
+model_bundle = joblib.load(MODEL_PATH)
+model = model_bundle["model"]
 
 ALLOWED_EXTENSIONS = {
     ".mp3",
@@ -17,143 +32,95 @@ ALLOWED_EXTENSIONS = {
 }
 
 MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
+CHUNK_SECONDS = 10
 
 
 def describe_music(tempo: float, energy: float) -> str:
-    """
-    Prototype heuristic only.
-    This is not a trained mood classifier.
-    """
+    """Wasf ta9ribi lel mousi9a; mouch ta7lil lel 7ala النفسيّة."""
     if energy >= 0.12 and tempo >= 115:
         return "high-energy"
-
     if energy < 0.07 and tempo < 90:
         return "calm"
-
     if tempo >= 115:
         return "fast-paced"
-
     if energy < 0.08:
         return "soft"
-
     return "steady"
 
 
-@app.get("/health")
-def health_check():
-    return {"status": "ok"}
+@app.get("/")
+def home():
+    return {"message": "MoodWave Music Analysis API is running"}
 
 
 @app.post("/analyze")
 async def analyze_audio(file: UploadFile = File(...)):
-    filename = file.filename or "audio-file"
-    extension = os.path.splitext(filename)[1].lower()
+    suffix = Path(file.filename or "").suffix.lower()
 
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=415,
-            detail="File type not supported. Use MP3, WAV, OGG, FLAC, M4A, or AAC.",
-        )
-
-    content = await file.read()
-
-    if not content:
+    if suffix not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail="The uploaded file is empty.",
+            detail="Format mta3 el fichier mouch ma9boul.",
         )
 
-    if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail="The file is larger than 25 MB.",
-        )
+    audio_bytes = await file.read(MAX_FILE_SIZE + 1)
+
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="El fichier feragh.")
+
+    if len(audio_bytes) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="El fichier akber men 25 MB.")
 
     temp_path = None
 
     try:
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=extension,
-        ) as temp_file:
-            temp_file.write(content)
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
+            temp_file.write(audio_bytes)
             temp_path = temp_file.name
 
-        # N7awlou el audio mono w sample rate 22050
-        y, sample_rate = librosa.load(
-            temp_path,
-            sr=22050,
-            mono=True,
-            duration=180,
-        )
+        y, _ = librosa.load(temp_path, sr=SAMPLE_RATE, mono=True)
 
         if y.size == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Could not read audio from this file.",
-            )
+            raise HTTPException(status_code=400, detail="Ma najamtech n9ra el audio.")
 
-        duration_seconds = float(
-            librosa.get_duration(y=y, sr=sample_rate)
-        )
+        chunk_size = CHUNK_SECONDS * SAMPLE_RATE
+        feature_rows = []
 
-        # Energy estimate men RMS
-        rms_values = librosa.feature.rms(y=y)[0]
-        energy = float(np.mean(rms_values))
+        for start in range(0, len(y), chunk_size):
+            chunk = y[start : start + chunk_size]
 
-        # Tempo estimate
-        tempo_values = librosa.feature.tempo(
-            y=y,
-            sr=sample_rate,
-        )
-        tempo = float(np.asarray(tempo_values).reshape(-1)[0])
+            if chunk.size == 0:
+                continue
 
-        # Spectral centroid: estimation lel brightness mta3 el son
-        centroid_values = librosa.feature.spectral_centroid(
-            y=y,
-            sr=sample_rate,
-        )[0]
-        spectral_centroid_hz = float(np.mean(centroid_values))
+            feature_rows.append(extract_features(chunk, SAMPLE_RATE))
 
-        # MFCC features: n7adhrouhom lel analyse future
-        mfcc_values = librosa.feature.mfcc(
-            y=y,
-            sr=sample_rate,
-            n_mfcc=13,
-        )
-        mfcc_means = np.mean(mfcc_values, axis=1).tolist()
+        if not feature_rows:
+            raise HTTPException(status_code=400, detail="Ma fama ch audio صالح للتحليل.")
 
-        result = {
-            "filename": filename,
-            "duration_seconds": round(duration_seconds, 2),
-            "tempo_bpm": round(tempo, 2),
-            "energy": round(energy, 4),
-            "spectral_centroid_hz": round(spectral_centroid_hz, 2),
-            "mood_hint": describe_music(tempo, energy),
-            "confidence": "not_calculated",
-            "note": (
-                "Prototype estimate based on music features. "
-                "It is not a psychological assessment."
-            ),
-            "features": {
-                "mfcc_means": [
-                    round(float(value), 4)
-                    for value in mfcc_means
-                ]
-            },
+        X = np.asarray(feature_rows, dtype=float)
+        predictions = model.predict(X)
+        mood = Counter(str(label) for label in predictions).most_common(1)[0][0]
+
+        avg_tempo = float(np.mean(X[:, 0]))
+        avg_energy = float(np.mean(X[:, 1]))
+
+        return {
+            "filename": file.filename,
+            "mood": mood,
+            "music_description": describe_music(avg_tempo, avg_energy),
+            "tempo": round(avg_tempo, 2),
+            "energy": round(avg_energy, 4),
+            "analyzed_chunks": len(feature_rows),
+            "note": "Hedha wasf lel mousi9a, mouch taشخيص wala ta7lil lel 7ala النفسيّة.",
         }
-
-        return result
 
     except HTTPException:
         raise
-
-    except Exception as error:
+    except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Could not analyze this audio file: {str(error)}",
-        )
-
+            detail=f"Saret mochkel waqt ta7lil el audio: {exc}",
+        ) from exc
     finally:
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)

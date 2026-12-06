@@ -4,3 +4,5 @@ python-multipart
 librosa
 soundfile
 numpy
+scikit-learn
+joblib
